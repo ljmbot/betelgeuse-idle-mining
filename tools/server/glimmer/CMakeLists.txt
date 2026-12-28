@@ -18,5 +18,11 @@ add_library(bel-glimmer STATIC glimmer.cu "${basin}/oasiskv_ggml_cuda.cu")
 set_target_properties(bel-glimmer PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17 CUDA_RUNTIME_LIBRARY Shared)
 target_compile_definitions(bel-glimmer PRIVATE G02E_TBITS=12 G02E_WARPS=8)
 target_include_directories(bel-glimmer PRIVATE "${basin}" "${PROJECT_SOURCE_DIR}/ggml/src" "${PROJECT_SOURCE_DIR}/scripts/glimmer")
-target_link_libraries(bel-glimmer PRIVATE llama-common llama ggml ggml-base ggml-cuda ggml-cpu CUDA::cudart CUDA::cublas)
+target_link_libraries(bel-glimmer PRIVATE llama-common llama ggml ggml-base ggml-cuda ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver)
 install(FILES "${BEL_GLIMMER_BASINKV}/LICENSE" DESTINATION share/licenses/betelgeuse RENAME LICENSE.BasinKV)
+
+# Phase 2 idle-loan gate driver (GPU; BEL_GLIMMER_IDLE_VMM=1 required).
+add_executable(bel-idle-loan-test test_idle_loan.cpp ../idle/scramble.cpp)
+target_include_directories(bel-idle-loan-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/.. ${PROJECT_SOURCE_DIR})
+target_link_libraries(bel-idle-loan-test PRIVATE bel-glimmer llama-common CUDA::cudart)
+target_compile_features(bel-idle-loan-test PRIVATE cxx_std_17)

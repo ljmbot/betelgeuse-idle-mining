@@ -47,6 +47,16 @@ private:
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
+    // Idle-miner callbacks (Phase 3). All run on the start_loop thread
+    // with mutex_tasks released; they do GPU work (sync/unmap/start).
+    // start returns true when a mining session is active; pause returns
+    // true only when the GPU is drained and compute may proceed
+    // (false is fatal: the caller must not run the model); should_stop
+    // is polled while a session runs (guard failure / session cap).
+    std::function<bool()> callback_mining_start;
+    std::function<bool()> callback_mining_pause;
+    std::function<bool()> callback_mining_should_stop;
+
 public:
     ~server_queue() { worker_stop(); }
 
@@ -96,8 +106,15 @@ public:
      * - Wait until req_stop_sleeping is set to true
      * - Call callback_sleeping_state(false)
      * - Exit sleeping state
+     *
+     * Idle-miner procedure (disabled if idle_miner_delay_ms < 0):
+     * - If no task is pending and n_inflight == 0 for idle_miner_delay_ms,
+     *   call callback_mining_start() with mutex_tasks released; on true
+     *   a session is active until callback_mining_pause() drains it.
+     * - A new task (or session cap expiry / callback_mining_should_stop())
+     *   pauses the miner before any task is processed.
      */
-    void start_loop(int64_t idle_sleep_ms = -1);
+    void start_loop(int64_t idle_sleep_ms = -1, int64_t idle_miner_delay_ms = -1, int64_t idle_miner_session_ms = 0);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
@@ -139,6 +156,18 @@ public:
     // note: caller will hold mutex_tasks while calling the callbacks
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
+    }
+
+    void on_mining_start(std::function<bool()> callback) {
+        callback_mining_start = std::move(callback);
+    }
+
+    void on_mining_pause(std::function<bool()> callback) {
+        callback_mining_pause = std::move(callback);
+    }
+
+    void on_mining_should_stop(std::function<bool()> callback) {
+        callback_mining_should_stop = std::move(callback);
     }
 
 private:

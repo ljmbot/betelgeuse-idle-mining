@@ -3928,6 +3928,10 @@ bool llama_moe_cache::has_split_banks() const {
     return pimpl->split_banks || pimpl->vmm_page;
 }
 
+bool llama_moe_cache::has_vmm() const {
+    return pimpl->vmm_page != 0;
+}
+
 int32_t llama_moe_cache::perm_slots_per_group() const {
     return pimpl->groups.empty() ? 0 : pimpl->groups.front().perm_slots;
 }

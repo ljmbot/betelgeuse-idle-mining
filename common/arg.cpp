@@ -1036,7 +1036,7 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
     };
     for (const char * sec : {"model loading", "context and kv cache", "expert offloading",
                              "prefill optimisation", "speculative decoding", "muse glimmer",
-                             "multimodal inference", "advanced options"}) {
+                             "multimodal inference", "idle mining", "advanced options"}) {
         auto it = section_options.find(sec);
         if (it != section_options.end()) {
             print_section(sec, it->second);
@@ -4151,6 +4151,67 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sleep_idle_seconds = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--idle-miner-lib"}, "PATH",
+        "path to libpearl_idle.so for idle Pearl mining (default: disabled; when set, mining runs only while the server is idle and a VMM loan is available)",
+        [](common_params & params, const std::string & value) {
+            params.idle_miner_lib = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-args"}, "ARGS",
+        "opaque key=value args string passed verbatim to pm_start_ex (never logged)",
+        [](common_params & params, const std::string & value) {
+            params.idle_miner_args = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-marker"}, "PATH",
+        "marker file that exists only while mining (default: ~/.cache/betelgeuse_idle_miner.running)",
+        [](common_params & params, const std::string & value) {
+            params.idle_miner_marker = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-delay-s"}, "SECONDS",
+        string_format("idle delay before a mining session (default: %d)", params.idle_miner_delay_s),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.idle_miner_delay_s = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-session-s"}, "SECONDS",
+        string_format("max mining session length per idle period (default: %d)", params.idle_miner_session_s),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.idle_miner_session_s = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-max-w"}, "WATTS",
+        string_format("power-limit cap for the idle-miner safety guard (default: %d)", params.idle_miner_max_w),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.idle_miner_max_w = value;
+        }
+    ).set_section("idle mining"));
+    add_opt(common_arg(
+        {"--idle-miner-min-free-ram-mib"}, "MIB",
+        string_format("host free-RAM floor for the idle-miner safety guard (default: %d)", params.idle_miner_min_free_ram_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.idle_miner_min_free_ram_mib = value;
+        }
+    ).set_section("idle mining"));
     add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",

@@ -51,10 +51,20 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    idle/idle_bridge.cpp
+    idle/idle_bridge.hpp
+    idle/idle_loan_vas.cpp
+    idle/idle_loan_vas.hpp
 )
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_include_directories(${TARGET} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(${TARGET} PRIVATE CUDA::cudart CUDA::cuda_driver)
 endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)

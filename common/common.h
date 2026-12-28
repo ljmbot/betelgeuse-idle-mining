@@ -752,6 +752,17 @@ struct common_params {
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
+    // Idle-miner bridge (Phase 1: loaded + guarded, never started; the
+    // loan and idle hook land in Phases 2-3). Empty lib = feature off.
+    // idle_miner_args is passed verbatim to pm_start_ex and never logged.
+    std::string idle_miner_lib;
+    std::string idle_miner_args;
+    std::string idle_miner_marker; // empty = ~/.cache/betelgeuse_idle_miner.running
+    int idle_miner_delay_s = 60;   // idle delay before a mining session
+    int idle_miner_session_s = 1200; // max session length per idle period
+    int idle_miner_max_w = 180;    // power-limit cap for the safety guard
+    int idle_miner_min_free_ram_mib = 1024; // host free-RAM floor for the guard
+
     std::vector<std::string> api_keys;
 
     std::string ssl_file_key  = "";                                                                         // NOLINT

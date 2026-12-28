@@ -1454,6 +1454,60 @@ double glimmer_engine::vram_free_mib() {
     return (double)fb / (1024.0 * 1024.0);
 }
 bool glimmer_engine::projector_eviction_active() const { return state->dyn_active; }
+
+glimmer_engine::idle_loan_stats glimmer_engine::idle_loan_info() const {
+    idle_loan_stats info;
+    info.vmm = state->data.idle_vmm;
+    info.page = state->data.vmm_page;
+    info.slab_start = state->data.slab_start;
+    info.slab_bytes = state->data.slab_bytes;
+    info.arena_capacity = state->data.capacity;
+    info.stored = state->data.stored;
+    return info;
+}
+
+bool glimmer_engine::idle_loan_begin() {
+    if (!state->data.idle_vmm || state->data.slab_lent) return false;
+    if (state->ctx) llama_synchronize(state->ctx);
+    if (state->dft.ctx) llama_synchronize(state->dft.ctx);
+    CU(cudaDeviceSynchronize());
+    const bool ok = state->data.loan_slab();
+    fprintf(stderr, "glimmer idle-loan: begin ok=%d slab=%.1f MiB\n", (int) ok,
+            double(state->data.slab_bytes) / 1048576.);
+    return ok;
+}
+
+bool glimmer_engine::idle_loan_end() {
+    if (!state->data.idle_vmm || !state->data.slab_lent) return false;
+    size_t fb = 0, tb = 0;
+    CU(cudaMemGetInfo(&fb, &tb));
+    fprintf(stderr, "glimmer idle-loan: end before restore free_mib=%.1f\n", double(fb) / 1048576.);
+    state->data.release_slab();
+    CU(cudaMemGetInfo(&fb, &tb));
+    fprintf(stderr, "glimmer idle-loan: end after re-upload free_mib=%.1f\n", double(fb) / 1048576.);
+    // Invalidate graphs and re-reserve at the current ubatch (the
+    // Phase 2-proven path: reserving at 512 here can OOM on the
+    // caching allocator's fragmented free blocks, and generate()
+    // re-reserves ubatch itself on the next request). Best-effort
+    // full-ubatch reserve afterwards so a shutdown right after the
+    // loan does not hit memory_breakdown() on a decode-width sched.
+    if (state->ctx) {
+        llama_internal_ctx_invalidate_scheduler(state->ctx);
+        if (state->prefill_ubatch_rows > 0 &&
+            int(llama_n_ubatch(state->ctx)) != state->prefill_ubatch_rows) {
+            try {
+                llama_internal_glimmer_reserve(state->ctx, uint32_t(state->prefill_ubatch_rows));
+            } catch (const std::exception & e) {
+                fprintf(stderr, "glimmer idle-loan: full-ubatch reserve deferred (%s); generate() will re-reserve\n", e.what());
+            }
+        }
+    }
+    CU(cudaDeviceSynchronize());
+    fprintf(stderr, "glimmer idle-loan: end (slab re-uploaded, graphs invalidated)\n");
+    return true;
+}
+
+bool glimmer_engine::idle_loan_lent() const { return state->data.slab_lent; }
 void glimmer_engine::mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens) {
     state->mmproj_phase_begin(phase, backend, image_index, image_total, tokens);
 }

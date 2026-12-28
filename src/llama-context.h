@@ -75,6 +75,8 @@ struct llama_context {
     void sched_reserve();
     friend void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
     friend void llama_internal_ctx_invalidate_scheduler(llama_context * ctx);
+    friend bool llama_internal_moe_loan_begin(llama_context * ctx, size_t lent_bytes, size_t * lent_out);
+    friend bool llama_internal_moe_loan_end(llama_context * ctx);
 
     void synchronize();
 
@@ -527,6 +529,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    int32_t moe_loan_dyn_saved = -1; // dyn_slots_per_group before an idle-miner loan; -1 = not lent
     std::unique_ptr<llama_basinkv> nemo_basinkv;
     std::unique_ptr<llama_nemo_bf16win> nemo_bf16win;
 
@@ -734,3 +737,7 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 };
+
+// Idle-miner loan of the dynamic MoE bank (VMM split-banks only).
+bool llama_internal_moe_loan_begin(llama_context * ctx, size_t lent_bytes, size_t * lent_out);
+bool llama_internal_moe_loan_end(llama_context * ctx);

@@ -178,4 +178,22 @@ struct glimmer_engine {
     void mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens);
     void mmproj_phase_end();
     void mmproj_cache_hit();
+
+    // Idle-miner VMM slab loan (BEL_GLIMMER_IDLE_VMM at load; Phase 2).
+    // idle_loan_begin() synchronises and unmaps the cold tail slab
+    // (>= 2304 MiB of packed MT12 bytes); idle_loan_end() re-maps it,
+    // re-uploads the pinned packed bytes, and invalidates CUDA graphs.
+    // The arena VA range persists; only physical pages are lent.
+    struct idle_loan_stats {
+        bool vmm = false;
+        size_t page = 0;
+        size_t slab_start = 0;
+        size_t slab_bytes = 0;
+        size_t arena_capacity = 0;
+        size_t stored = 0;
+    };
+    idle_loan_stats idle_loan_info() const;
+    bool idle_loan_begin();
+    bool idle_loan_end();
+    bool idle_loan_lent() const;
 };

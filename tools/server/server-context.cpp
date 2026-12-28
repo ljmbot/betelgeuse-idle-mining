@@ -21,11 +21,14 @@
 #include "server-stream.h"
 #include "betelgeuse-profile.h"
 #include "betelgeuse-dashboard-embed.h"
+#include "idle/idle_bridge.hpp"
+#include "idle/idle_loan_vas.hpp"
 
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "src/llama-context.h"
 #include "src/llama-vocab.h"
 #include "src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "src/llama-continuum.h"
@@ -530,6 +533,43 @@ struct inkling2_server_worker {
         }
 
         error_message = "direct checkpoint engine closed its output";
+        return false;
+    }
+
+    // Idle-miner loan: shrink the engine's expert pools by `bytes`
+    // and wait for the engine's ack. The engine maps the miner's
+    // VA arena itself (its thread owns the VMM context) and
+    // returns the five addresses in LOAN_OK. Serialized with
+    // generate() by the worker mutex, so the device is idle when
+    // the shrink runs.
+    bool loan(size_t bytes, uint64_t big[4], uint64_t & small) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!engine.alive() || !engine.write_line("LOAN " + std::to_string(bytes))) return false;
+        std::string line;
+        while (engine.read_line(line)) {
+            if (line.rfind("LOAN_OK ", 0) == 0) {
+                std::istringstream in(line.substr(8));
+                uint64_t v[5];
+                for (int i = 0; i < 5; ++i) {
+                    if (!(in >> v[i])) return false;
+                }
+                for (int i = 0; i < 4; ++i) big[i] = v[i];
+                small = v[4];
+                return true;
+            }
+            if (line.rfind("ERR ", 0) == 0) return false;
+        }
+        return false;
+    }
+
+    bool unloan() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!engine.alive() || !engine.write_line("UNLOAN")) return false;
+        std::string line;
+        while (engine.read_line(line)) {
+            if (line == "UNLOAN_OK") return true;
+            if (line.rfind("ERR ", 0) == 0) return false;
+        }
         return false;
     }
 
@@ -1794,6 +1834,13 @@ public:
     }
 
     ~server_context_impl() {
+        // Idle-miner bridge (Phase 1: inert, never started). Stop the
+        // guard thread before destroying the model context.
+        if (idle_guard_thread) {
+            idle_guard_thread->stop();
+            idle_guard_thread.reset();
+        }
+        idle_bridge.reset();
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1814,6 +1861,195 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+
+    // Idle-miner bridge, Phase 1: constructed once when --idle-miner-lib
+    // is set. Loaded and guarded, but never started (no loan yet).
+    bool idle_bridge_constructed = false;
+    std::unique_ptr<bel_idle::IdleBridge> idle_bridge;
+    std::unique_ptr<bel_idle::IdleGuardThread> idle_guard_thread;
+
+    // Idle-miner session state (Phase 3 Glimmer VMM slab / Phase 4
+    // Qwen4 dynamic MoE bank).
+    enum class IdleLoanBackend { NONE, GLIMMER, MOE, INKLING };
+    IdleLoanBackend idle_loan_backend = IdleLoanBackend::NONE;
+    bool idle_miner_init_done = false;
+    bool idle_miner_active = false;    // a session is running right now
+    bool idle_miner_disabled = false;  // DRAINED_FAILED: off until restart
+    std::unique_ptr<IdleLoanVas> mining_vas;
+    // Inkling: VAs owned by the engine (mapped in its thread).
+    uint64_t inkling_big_[4] = {};
+    uint64_t inkling_small_ = 0;
+
+    bool moe_loan_ready() const {
+        const llama_moe_cache * mc = ctx_tgt ? ctx_tgt->get_moe_cache() : nullptr;
+        return mc && mc->has_split_banks() && mc->has_vmm() && mc->dyn_bytes() >=
+            IdleLoanVas::BIG_BYTES * 4 + IdleLoanVas::SMALL_BYTES;
+    }
+
+    bool idle_miner_ready() const {
+        if (!idle_bridge || !idle_bridge->loaded()) return false;
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        if (idle_loan_backend == IdleLoanBackend::INKLING) return direct_worker != nullptr;
+#endif
+        if (!mining_vas || !mining_vas->reserved()) return false;
+        if (idle_loan_backend == IdleLoanBackend::GLIMMER) return glimmer && glimmer->idle_loan_info().vmm;
+        if (idle_loan_backend == IdleLoanBackend::MOE) return moe_loan_ready();
+        return false;
+    }
+
+    bool loan_begin() {
+        if (idle_loan_backend == IdleLoanBackend::GLIMMER) {
+            if (glimmer->idle_loan_lent()) return false;
+            return glimmer->idle_loan_begin();
+        }
+        if (idle_loan_backend == IdleLoanBackend::MOE) {
+            size_t lent = 0;
+            return llama_internal_moe_loan_begin(ctx_tgt, IdleLoanVas::BIG_BYTES * 4 + IdleLoanVas::SMALL_BYTES, &lent);
+        }
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        if (idle_loan_backend == IdleLoanBackend::INKLING) {
+            return direct_worker && direct_worker->loan(
+                IdleLoanVas::BIG_BYTES * 4 + IdleLoanVas::SMALL_BYTES, inkling_big_, inkling_small_);
+        }
+#endif
+        return false;
+    }
+
+    bool loan_end() {
+        if (idle_loan_backend == IdleLoanBackend::GLIMMER) return glimmer->idle_loan_end();
+        if (idle_loan_backend == IdleLoanBackend::MOE) return llama_internal_moe_loan_end(ctx_tgt);
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        if (idle_loan_backend == IdleLoanBackend::INKLING) return direct_worker && direct_worker->unloan();
+#endif
+        return true;
+    }
+
+    void init_idle_miner() {
+        if (idle_miner_init_done) return;
+        idle_miner_init_done = true;
+        if (!idle_bridge || !idle_bridge->loaded()) return;
+        if (glimmer && glimmer->idle_loan_info().vmm) {
+            idle_loan_backend = IdleLoanBackend::GLIMMER;
+        }
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        else if (direct_worker) {
+            idle_loan_backend = IdleLoanBackend::INKLING;
+        }
+#endif
+        else if (moe_loan_ready()) {
+            idle_loan_backend = IdleLoanBackend::MOE;
+        } else {
+            SRV_WRN("%s", "idle miner: no loan available (needs BEL_GLIMMER_IDLE_VMM=1, a VMM split-bank MoE cache, or the Inkling 2 engine); mining disabled\n");
+            return;
+        }
+        queue_tasks.on_mining_start([this]() { return start_idle_mining_session(); });
+        queue_tasks.on_mining_pause([this]() { return stop_idle_mining_session(); });
+        queue_tasks.on_mining_should_stop([this]() { return idle_miner_should_stop(); });
+        if (idle_loan_backend != IdleLoanBackend::INKLING) {
+            mining_vas = std::make_unique<IdleLoanVas>();
+            if (!mining_vas->reserve()) {
+                SRV_ERR("%s", "idle miner: VA reservation failed; mining disabled\n");
+                mining_vas.reset();
+                idle_loan_backend = IdleLoanBackend::NONE;
+                return;
+            }
+        }
+        const double lent_mib = idle_loan_backend == IdleLoanBackend::GLIMMER ?
+            double(glimmer->idle_loan_info().slab_bytes) / 1048576. :
+            idle_loan_backend == IdleLoanBackend::MOE ?
+                double(ctx_tgt->get_moe_cache()->dyn_bytes()) / 1048576. :
+                double(IdleLoanVas::BIG_BYTES * 4 + IdleLoanVas::SMALL_BYTES) / 1048576.;
+        SRV_INF("idle miner armed (%s): %.1f MiB loanable, delay %ds, session cap %ds\n",
+                idle_loan_backend == IdleLoanBackend::GLIMMER ? "glimmer slab" :
+                idle_loan_backend == IdleLoanBackend::MOE ? "moe dynamic bank" : "inkling pools",
+                lent_mib, params_base.idle_miner_delay_s, params_base.idle_miner_session_s);
+    }
+
+    bool idle_miner_should_stop() const {
+        return !idle_guard_thread || !idle_guard_thread->ok();
+    }
+
+    bool start_idle_mining_session() {
+        if (idle_miner_disabled || !idle_miner_ready() || idle_miner_active) return false;
+        if (!idle_guard_thread || !idle_guard_thread->ok()) {
+            SRV_WRN("%s", "idle miner: safety guard refused (power limit, temperature, free RAM, or guard check failing)\n");
+            return false;
+        }
+        if (idle_loan_backend == IdleLoanBackend::GLIMMER && glimmer->idle_loan_lent()) return false;
+        if (!loan_begin()) {
+            SRV_ERR("%s", "idle miner: loan_begin failed\n");
+            return false;
+        }
+        // Inkling maps the miner's VAs itself (engine thread); the
+        // other backends map them here from the reserved VA ranges.
+        const uint64_t * big = inkling_big_;
+        uint64_t small = inkling_small_;
+        if (idle_loan_backend != IdleLoanBackend::INKLING) {
+            if (!mining_vas || !mining_vas->map_physical()) {
+                SRV_ERR("%s", "idle miner: loan VA mapping failed\n");
+                loan_end();
+                return false;
+            }
+            big = mining_vas->big();
+            small = mining_vas->small();
+        }
+        const int rc = idle_bridge->start(big, small, IdleLoanVas::SMALL_BYTES);
+        if (rc != 0) {
+            if (idle_loan_backend != IdleLoanBackend::INKLING) mining_vas->unmap_physical();
+            loan_end();
+            SRV_ERR("idle miner: bridge start refused (rc=%d)\n", rc);
+            return false;
+        }
+        idle_miner_active = true;
+        SRV_INF("%s", "idle miner: session started\n");
+        return true;
+    }
+
+    bool stop_idle_mining_session() {
+        if (!idle_miner_active) return true;
+        const int rc = idle_bridge->pause(10000);
+        if (!bel_idle::pause_drained(rc)) {
+            // NOT_DRAINED: keep mining_vas / slab lent; the caller aborts
+            // rather than run compute on a possibly busy GPU.
+            SRV_ERR("%s", "idle miner: pause did not drain (rc=%d)\n", rc);
+            return false;
+        }
+        if (rc == static_cast<int>(bel_idle::PauseResult::DRAINED_FAILED)) {
+            idle_miner_disabled = true;
+            SRV_WRN("%s", "idle miner: backend reported an error; mining off until restart\n");
+        }
+        if (idle_loan_backend != IdleLoanBackend::INKLING) mining_vas->unmap_physical();
+        loan_end();
+        idle_miner_active = false;
+        SRV_INF("idle miner: session paused (rc=%d)\n", rc);
+        return true;
+    }
+
+    void init_idle_bridge(const common_params & params) {
+        if (idle_bridge_constructed || params.idle_miner_lib.empty()) {
+            return;
+        }
+        idle_bridge_constructed = true;
+        idle_bridge = std::make_unique<bel_idle::IdleBridge>(
+            params.idle_miner_lib, params.idle_miner_args, params.idle_miner_marker);
+        if (idle_bridge->disabled()) {
+            SRV_WRN("%s", "idle miner disabled by stale marker (see bridge log)\n");
+            return;
+        }
+        if (!idle_bridge->load()) {
+            SRV_WRN("%s", "idle miner bridge failed to load; continuing without it\n");
+            return;
+        }
+        bel_idle::IdleGuard guard(static_cast<double>(params.idle_miner_max_w),
+                                  static_cast<uint64_t>(params.idle_miner_min_free_ram_mib) * 1024ULL * 1024ULL,
+                                  &bel_idle::IdleGuard::read_default);
+        idle_guard_thread = std::make_unique<bel_idle::IdleGuardThread>(
+            std::move(guard), std::chrono::seconds(2), std::chrono::seconds(10),
+            [this]() { if (idle_bridge) { idle_bridge->sync_marker(); } },
+            [this]() { return idle_bridge && idle_bridge->running(); });
+        idle_guard_thread->start();
+        SRV_INF("%s", "idle miner bridge loaded; mining disabled (no loan / idle hook in Phase 1)\n");
+    }
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -2271,6 +2507,7 @@ private:
         });
         queue_tasks.on_update_slots([this]() { update_slots(); });
         queue_tasks.on_sleeping_state([this](bool sleeping) { handle_sleeping_state(sleeping); });
+        init_idle_miner();
         metrics.init();
 
         params = params_base;
@@ -2571,7 +2808,14 @@ public:
             direct_backend = true;
             mtmd_cap.chat = true;
 
-            const int cpu_threads = params_base.cpuparams.n_threads > 0 ? params_base.cpuparams.n_threads : 5;
+            // 0 = GPU-only expert execution (required on CPUs without
+            // AVX2+FMA+F16C, where the CPU path cannot run). -t <= 0
+            // is resolved to hardware_concurrency at parse time, so
+            // INK2_CPU_THREADS is the way to request GPU-only.
+            int cpu_threads = params_base.cpuparams.n_threads;
+            if (const char * env = std::getenv("INK2_CPU_THREADS"); env && *env) {
+                cpu_threads = std::atoi(env);
+            }
 
             // A direct request must not inherit experiment settings from a DSpark session.
             // Keep plain decode unless the caller explicitly asks to override the tuned profile.
@@ -2707,6 +2951,7 @@ public:
         const bool is_resume = sleeping;
 
         params_base = params;
+        init_idle_bridge(params);
         if (!params.glimmer_mode.empty()) {
 #ifdef BEL_GLIMMER
             return init_glimmer(params);
@@ -3228,6 +3473,7 @@ public:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        init_idle_miner();
 
         metrics.init();
 
@@ -7961,7 +8207,10 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
-    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    const bool mining = !params.idle_miner_lib.empty() && impl->idle_miner_ready();
+    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000,
+        mining ? params.idle_miner_delay_s * 1000 : -1,
+        mining ? params.idle_miner_session_s * 1000 : 0);
 }
 
 void server_context::terminate() {

@@ -3,10 +3,16 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cuda/custom-dispatch.h"
+#include <cuda.h>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
+
+#ifndef CU_DRV
+#define CU_DRV(expr) do { CUresult e_ = (expr); if (e_ != CUDA_SUCCESS) { \
+    fprintf(stderr, "%s:%d: CUDA driver error %d\n", __FILE__, __LINE__, (int) e_); exit(1); } } while (0)
+#endif
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
@@ -55,6 +61,82 @@ struct residency {
     void * linear_host = nullptr;
     bool linear_host_pinned = false;
     size_t linear_retained = 0;
+
+    // Idle-miner VMM slab (BEL_GLIMMER_IDLE_VMM): the arena is reserved
+    // with cuMemAddressReserve and mapped in granularity pages instead
+    // of one cudaMalloc. The last >=2304 MiB of packed bytes is kept in
+    // a pinned host copy so a loan can unmap the slab and re-upload it
+    // on return. VA range persists across loans; only physical pages go.
+    bool idle_vmm = false;
+    bool slab_lent = false;
+    size_t vmm_page = 0;
+    size_t vmm_mapped = 0;      // granularity-rounded bytes mapped
+    size_t slab_start = 0;      // byte offset of the slab in the arena
+    size_t slab_bytes = 0;      // packed bytes in the pinned copy
+    size_t slab_mapped = 0;     // granularity-rounded bytes unmapped/mapped
+    void * slab_host = nullptr; // cudaMallocHost copy of [slab_start, stored)
+
+    static constexpr size_t idle_loan_min_bytes = size_t(2304) * 1024 * 1024;
+
+    size_t vmm_granularity(int device) {
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device;
+        size_t page = 0;
+        CU_DRV(cuMemGetAllocationGranularity(&page, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
+        return page;
+    }
+
+    // Map `bytes` (granularity-rounded) at base, one granularity page at
+    // a time, then set read/write access for the whole range.
+    void vmm_map_range(CUdeviceptr base, size_t bytes) {
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = 0; // single device; caller set the current device
+        CUmemAccessDesc access = {};
+        access.location = prop.location;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        size_t pos = 0;
+        while (pos < bytes) {
+            CUmemGenericAllocationHandle handle;
+            CU_DRV(cuMemCreate(&handle, vmm_page, &prop, 0));
+            CU_DRV(cuMemMap(base + pos, vmm_page, 0, handle, 0));
+            CU_DRV(cuMemRelease(handle));
+            pos += vmm_page;
+        }
+        CU_DRV(cuMemSetAccess(base, bytes, &access, 1));
+    }
+
+    void vmm_reserve(size_t bytes) {
+        // cuMemAddressReserve requires a granularity multiple.
+        bytes = (bytes + vmm_page - 1) / vmm_page * vmm_page;
+        vmm_mapped = bytes;
+        CUdeviceptr base;
+        CU_DRV(cuMemAddressReserve(&base, bytes, 0, 0, 0));
+        device = reinterpret_cast<u32 *>(static_cast<uintptr_t>(base));
+        vmm_map_range(base, vmm_mapped);
+    }
+
+    // Unmap the cold tail slab (>= idle_loan_min_bytes of packed bytes).
+    // Caller must have synchronised the device first.
+    bool loan_slab() {
+        if (!idle_vmm || !device || slab_lent || slab_bytes < idle_loan_min_bytes) return false;
+        CU_DRV(cuMemUnmap(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(device)) + slab_start, slab_mapped));
+        slab_lent = true;
+        return true;
+    }
+
+    // Re-map the slab fresh and re-upload the pinned packed bytes.
+    void release_slab() {
+        if (!idle_vmm || !device || !slab_lent) return;
+        CU(cudaDeviceSynchronize());
+        vmm_map_range(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(device)) + slab_start, slab_mapped);
+        CU(cudaMemcpy(device + slab_start / 4, slab_host, slab_bytes, cudaMemcpyHostToDevice));
+        CU(cudaDeviceSynchronize());
+        slab_lent = false;
+    }
 
     size_t ev_packed_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.packed_bytes; return s; }
     size_t ev_alloc_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.alloc_bytes; return s; }
@@ -105,6 +187,10 @@ struct residency {
     }
 
     size_t evict_device_to(double needed_mib) {
+        if (idle_vmm) {
+            fprintf(stderr, "glimmer idle-vmm: linear arena eviction disabled under BEL_GLIMMER_IDLE_VMM (use the slab loan)\n");
+            return 0;
+        }
         if (!device) return 0;
         size_t fb = 0, tb = 0;
         CU(cudaMemGetInfo(&fb, &tb));
@@ -160,6 +246,7 @@ struct residency {
     }
 
     void restore_device() {
+        if (idle_vmm) return; // slab restore is release_slab()'s job
         if (!linear_host) return;
         if (device) CU(cudaFree(device));
         device = nullptr;
@@ -174,7 +261,14 @@ struct residency {
     ~residency() {
         for (auto & b : ev_buffers) { if (b.dev) cudaFree(b.dev); if (b.pinned) cudaFreeHost(b.pinned); }
         if (linear_host) { if (linear_host_pinned) cudaFreeHost(linear_host); else free(linear_host); }
-        if (device) CU(cudaFree(device));
+        if (slab_host) cudaFreeHost(slab_host);
+        if (idle_vmm && device) {
+            CU_DRV(cuMemUnmap(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(device)), vmm_mapped));
+            CU_DRV(cuMemAddressFree(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(device)), vmm_mapped));
+            device = nullptr;
+        } else if (device) {
+            CU(cudaFree(device));
+        }
     }
 
     using place_fn = bool (*)(projection &, ggml_tensor &, const u32 *, size_t);
@@ -204,7 +298,14 @@ struct residency {
         CU(cudaMalloc(&raw, max_groups * sizeof(block)));
         check = nullptr;
         if (audit) CU(cudaMalloc(&check, max_groups * sizeof(block)));
-        else CU(cudaMalloc(&device, capacity));
+        else if (std::getenv("BEL_GLIMMER_IDLE_VMM")) {
+            int dev_ord = 0;
+            CU(cudaGetDevice(&dev_ord));
+            vmm_page = vmm_granularity(dev_ord);
+            idle_vmm = true;
+            vmm_reserve(capacity);
+            printf("idle-vmm: arena reserved %zu MiB page=%zu MiB\n", capacity / 1048576, vmm_page / 1048576);
+        } else CU(cudaMalloc(&device, capacity));
         CU(cudaMalloc(&scratch, size_t(max_groups / 32) * (1 + MT::hdr_f + 256 + MT::max_words) * 4));
         CU(cudaMalloc(&cursor, 4));
         std::vector<block> copy(audit ? max_groups : 0);
@@ -305,6 +406,22 @@ struct residency {
         CU(cudaFree(scratch));
         CU(cudaFree(cursor));
         linear_retained = capacity;
+        if (!audit && idle_vmm) {
+            // Pin the cold tail slab (>= idle_loan_min_bytes of packed
+            // bytes, granularity-aligned) for loan re-upload.
+            if (stored < idle_loan_min_bytes + vmm_page) {
+                fprintf(stderr, "idle-vmm: stored %zu too small for a %zu MiB slab\n",
+                        stored, idle_loan_min_bytes / 1048576);
+                exit(3);
+            }
+            slab_start = (stored - idle_loan_min_bytes) & ~(vmm_page - 1);
+            slab_bytes = stored - slab_start;
+            slab_mapped = (slab_bytes + vmm_page - 1) / vmm_page * vmm_page;
+            CU(cudaMallocHost(&slab_host, slab_bytes));
+            CU(cudaMemcpy(slab_host, device + slab_start / 4, slab_bytes, cudaMemcpyDeviceToHost));
+            printf("idle-vmm: slab start=%zu MiB bytes=%.1f MiB mapped=%.1f MiB\n",
+                   slab_start / 1048576, double(slab_bytes) / 1048576., double(slab_mapped) / 1048576.);
+        }
         const size_t total_stored = stored + ev_packed_bytes();
         printf("codec=MT%d tensors=%d tested=%zu raw=%zu stored=%zu (linear %zu + ev %zu) bpw=%.6f norms=%zu resident_mib=%.3f\n",
                TBITS, num, tested, logical, total_stored, stored, ev_packed_bytes(),

@@ -1583,7 +1583,6 @@ void nemo_bf16win_unpack_to_bf16(
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
-    { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
     { "nemo_basinkv_mqa_sub_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_sub_zc_forward },
     { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_zc_forward },

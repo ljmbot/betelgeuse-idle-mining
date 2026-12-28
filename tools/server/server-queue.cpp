@@ -280,7 +280,7 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     }
 }
 
-void server_queue::start_loop(int64_t idle_sleep_ms) {
+void server_queue::start_loop(int64_t idle_sleep_ms, int64_t idle_miner_delay_ms, int64_t idle_miner_session_ms) {
     running = true;
     time_last_task = ggml_time_ms();
 
@@ -301,7 +301,25 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         return (now - time_last_task) >= idle_sleep_ms;
     };
 
+    // Idle-miner session state (local to this loop; callbacks run
+    // unlocked). At most one session per idle period: after a cap /
+    // guard stop, mining_suppressed blocks restart until a task is
+    // processed again.
+    bool mining = false;
+    int64_t mining_started_at = 0;
+    bool mining_suppressed = false;
+
     while (true) {
+        // Pause the miner before any task is processed (launch happens
+        // inside process_new_tasks via callback_new_task).
+        if (mining) {
+            const bool drained = callback_mining_pause ? callback_mining_pause() : false;
+            mining = false;
+            if (!drained) {
+                GGML_ABORT("idle miner did not drain the GPU; refusing to run compute");
+            }
+        }
+
         QUE_DBG("%s", "processing new tasks\n");
         if (process_new_tasks(false)) {
             break; // terminate
@@ -326,6 +344,42 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
             if (!running || !queue_tasks.empty()) {
                 break; // go back to process new tasks or terminate
+            }
+
+            const int64_t now_ms = ggml_time_ms();
+
+            // Idle-miner session handling. Mining and sleeping are
+            // mutually exclusive (sleeping destroys the context).
+            if (idle_miner_delay_ms >= 0 && !sleeping) {
+                if (mining) {
+                    const bool capped = idle_miner_session_ms > 0 &&
+                                        (now_ms - mining_started_at) >= idle_miner_session_ms;
+                    const bool should_stop = !capped && callback_mining_should_stop &&
+                                             callback_mining_should_stop();
+                    if (capped || should_stop) {
+                        lock.unlock();
+                        const bool drained = callback_mining_pause ? callback_mining_pause() : false;
+                        lock.lock();
+                        mining = false;
+                        mining_suppressed = true;
+                        if (!drained) {
+                            GGML_ABORT("idle miner did not drain the GPU on stop; refusing to run compute");
+                        }
+                    }
+                } else if (!mining_suppressed && n_inflight == 0 && !should_sleep() &&
+                           (now_ms - time_last_task) >= idle_miner_delay_ms) {
+                    lock.unlock();
+                    const bool started = callback_mining_start ? callback_mining_start() : false;
+                    lock.lock();
+                    if (started) {
+                        mining = true;
+                        mining_started_at = ggml_time_ms();
+                    } else {
+                        // Refused (guard / loan failure): do not retry
+                        // until a task is processed again.
+                        mining_suppressed = true;
+                    }
+                }
             }
 
             // no tasks, check for sleeping state
@@ -356,10 +410,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // process new tasks
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                bool res = condition_tasks.wait_for(lock, max_wait_time, [&] {
                     return (!queue_tasks.empty() || !running);
                 });
                 if (res) {
+                    // A task arrived (or termination): allow a fresh mining
+                    // session after this idle period.
+                    if (!queue_tasks.empty()) {
+                        mining_suppressed = false;
+                    }
                     break; // new task arrived or terminate
                 }
                 // otherwise, loop again to check sleeping condition

@@ -109,6 +109,7 @@ public:
 
     bool has_fixed_layout() const;
     bool has_split_banks() const;
+    bool has_vmm() const;
     bool has_nemo_pager() const;
     size_t host_arena_bytes() const;
     double gpu_fill_fraction() const;

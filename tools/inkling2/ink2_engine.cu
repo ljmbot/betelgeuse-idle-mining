@@ -3950,6 +3950,9 @@ bool g_slide_compact = false;
 int g_slide_last_pos = -1;
 void sess_rebind();
 double now_ms();
+bool g_loaned = false; // idle-miner loan: expert pools shrunk by byte budget, regrown on UNLOAN
+VRange g_loan_vas[5];  // idle-miner VA arena: 4x512 MiB + 256 MiB, mapped in the engine thread
+bool g_loan_vas_init = false;
 __global__ void k_repack_ring(const uint8_t* src, uint8_t* dst, size_t bytes_per_row, int old_cap, int new_cap,
                               int last_pos, int rows) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -9392,6 +9395,55 @@ int ink2_engine_main(int argc, char** argv) {
                 q.pop_front();
             }
             if (line == "QUIT") break;
+            if (line.rfind("LOAN ", 0) == 0) {
+                // Idle-miner loan: shrink the expert pools by a byte
+                // budget (MXFP8 first, then NVFP4, floors respected).
+                // The command loop only runs between generations, so
+                // the device is idle; pool_resize fences and evicts.
+                if (g_loaned) { ink2_emit("ERR already loaned"); continue; }
+                const double bytes = std::atof(line.c_str() + 5);
+                if (bytes <= 0 || !pool_shrink_plan(bytes).fits) {
+                    ink2_emit("ERR loan would violate expert pool floors"); continue;
+                }
+                CK(cudaDeviceSynchronize());
+                pools_release(bytes, "idle-miner loan");
+                // Map the miner's VA arena in this thread (the
+                // server thread cannot create VMM handles against
+                // this context). VAs are reserved once, pages come
+                // and go with the loan.
+                if (!g_loan_vas_init) {
+                    const size_t sizes[5] = { 512ull << 20, 512ull << 20, 512ull << 20, 512ull << 20, 256ull << 20 };
+                    for (int i = 0; i < 5; ++i) g_loan_vas[i].init(sizes[i]);
+                    g_loan_vas_init = true;
+                }
+                bool mapped = true;
+                for (int i = 0; i < 5; ++i) {
+                    if (!g_loan_vas[i].map_to(g_loan_vas[i].reserved)) { mapped = false; break; }
+                }
+                if (!mapped) {
+                    for (int i = 0; i < 5; ++i) g_loan_vas[i].unmap_to(0);
+                    ink2_emit("ERR loan VA mapping failed"); continue;
+                }
+                g_loaned = true;
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "LOAN_OK %llu %llu %llu %llu %llu",
+                        (unsigned long long) g_loan_vas[0].base, (unsigned long long) g_loan_vas[1].base,
+                        (unsigned long long) g_loan_vas[2].base, (unsigned long long) g_loan_vas[3].base,
+                        (unsigned long long) g_loan_vas[4].base);
+                ink2_emit(buf);
+                continue;
+            }
+            if (line == "UNLOAN") {
+                // Return the loan: regrow the pools to fill free VRAM
+                // (fresh pages; experts are refetched on demand).
+                if (!g_loaned) { ink2_emit("ERR not loaned"); continue; }
+                CK(cudaDeviceSynchronize());
+                for (int i = 0; i < 5; ++i) g_loan_vas[i].unmap_to(0);
+                pools_fill(true);
+                g_loaned = false;
+                ink2_emit("UNLOAN_OK");
+                continue;
+            }
             if (line.rfind("GEN ", 0) != 0) { ink2_emit("ERR unsupported command"); continue; }
             stop.store(false);
             std::vector<std::string> f;

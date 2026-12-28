@@ -2164,6 +2164,72 @@ void llama_internal_ctx_invalidate_scheduler(llama_context * ctx) {
     ctx->sched_need_reserve = true;
 }
 
+// Idle-miner loan of the dynamic MoE bank (VMM split-banks only).
+// Shrinks the dynamic tail with resize_dynamic(); the permanent
+// prefix stays mapped. The returned pages are re-mapped fresh on
+// loan_end, so dynamic experts are refetched from the host copy by
+// the LRU miss path. Requires has_split_banks() && has_vmm().
+bool llama_internal_moe_loan_begin(llama_context * ctx, size_t lent_bytes, size_t * lent_out) {
+    if (ctx->moe_loan_dyn_saved >= 0 || !ctx->moe_cache ||
+            !ctx->moe_cache->has_split_banks() || !ctx->moe_cache->has_vmm()) {
+        return false;
+    }
+    const int32_t cur = ctx->moe_cache->dyn_slots_per_group();
+    const size_t cur_bytes = ctx->moe_cache->dyn_bytes();
+    if (cur <= 1 || cur_bytes < lent_bytes) {
+        return false;
+    }
+    // Pick the largest target whose estimate frees >= lent_bytes.
+    // estimate_dyn_bytes is page-quantized, so a 1-slot delta can be
+    // 0; binary-search instead of deriving a per-slot byte size.
+    // Floor is just 1: resize_dynamic clamps to n_expert_used, and
+    // loan_end restores the exact saved slot count, so the decode /
+    // prefill floors do not constrain a loan taken while idle.
+    int32_t lo = 1;
+    int32_t hi = cur; // estimate(hi) == cur_bytes > cur_bytes - lent_bytes
+    while (lo < hi) {
+        const int32_t mid = lo + (hi - lo + 1) / 2;
+        if (cur_bytes - ctx->moe_cache->estimate_dyn_bytes(mid) >= lent_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int32_t target = lo;
+    if (target >= cur || cur_bytes - ctx->moe_cache->estimate_dyn_bytes(target) < lent_bytes) {
+        return false;
+    }
+    if (!ctx->moe_cache->resize_dynamic(target)) {
+        return false;
+    }
+    ctx->moe_loan_dyn_saved = cur;
+    if (lent_out) {
+        *lent_out = cur_bytes - ctx->moe_cache->estimate_dyn_bytes(target);
+    }
+    // Tensor shapes changed; drop captured graphs and re-reserve on
+    // the next compute (same as the memory governor's need_re_reserve).
+    llama_internal_ctx_invalidate_scheduler(ctx);
+    return true;
+}
+
+bool llama_internal_moe_loan_end(llama_context * ctx) {
+    if (ctx->moe_loan_dyn_saved < 0 || !ctx->moe_cache) {
+        return false;
+    }
+    const int32_t saved = ctx->moe_loan_dyn_saved;
+    ctx->moe_loan_dyn_saved = -1;
+    if (!ctx->moe_cache->resize_dynamic(saved)) {
+        LLAMA_LOG_WARN("%s: moe loan return resize to %d slots failed\n", __func__, saved);
+        return false;
+    }
+    llama_internal_ctx_invalidate_scheduler(ctx);
+    // Reserve immediately (not deferred to the next compute) so a
+    // shutdown right after the loan does not hit memory_breakdown()
+    // on an unreserved scheduler.
+    ctx->sched_reserve();
+    return true;
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
