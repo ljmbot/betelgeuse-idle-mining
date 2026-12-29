@@ -2165,17 +2165,20 @@ void llama_internal_ctx_invalidate_scheduler(llama_context * ctx) {
 }
 
 // Idle-miner loan of the dynamic MoE bank (VMM split-banks only).
-// Shrinks the dynamic tail with resize_dynamic(); the permanent
+// Shrinks the dynamic tail with resize_dynamic_device(0); the permanent
 // prefix stays mapped. The returned pages are re-mapped fresh on
 // loan_end, so dynamic experts are refetched from the host copy by
 // the LRU miss path. Requires has_split_banks() && has_vmm().
+// Device 0 only: the loan lends pages from GPU 0's dynamic tail and
+// leaves other devices' dynamic banks at full size, so split
+// inference stays fully cached while the miner runs on device 0.
 bool llama_internal_moe_loan_begin(llama_context * ctx, size_t lent_bytes, size_t * lent_out) {
     if (ctx->moe_loan_dyn_saved >= 0 || !ctx->moe_cache ||
             !ctx->moe_cache->has_split_banks() || !ctx->moe_cache->has_vmm()) {
         return false;
     }
-    const int32_t cur = ctx->moe_cache->dyn_slots_per_group();
-    const size_t cur_bytes = ctx->moe_cache->dyn_bytes();
+    const int32_t cur = ctx->moe_cache->dyn_slots_device(0);
+    const size_t cur_bytes = ctx->moe_cache->dyn_bytes_device(0);
     if (cur <= 1 || cur_bytes < lent_bytes) {
         return false;
     }
@@ -2189,22 +2192,22 @@ bool llama_internal_moe_loan_begin(llama_context * ctx, size_t lent_bytes, size_
     int32_t hi = cur; // estimate(hi) == cur_bytes > cur_bytes - lent_bytes
     while (lo < hi) {
         const int32_t mid = lo + (hi - lo + 1) / 2;
-        if (cur_bytes - ctx->moe_cache->estimate_dyn_bytes(mid) >= lent_bytes) {
+        if (cur_bytes - ctx->moe_cache->estimate_dyn_bytes_device(0, mid) >= lent_bytes) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
     const int32_t target = lo;
-    if (target >= cur || cur_bytes - ctx->moe_cache->estimate_dyn_bytes(target) < lent_bytes) {
+    if (target >= cur || cur_bytes - ctx->moe_cache->estimate_dyn_bytes_device(0, target) < lent_bytes) {
         return false;
     }
-    if (!ctx->moe_cache->resize_dynamic(target)) {
+    if (!ctx->moe_cache->resize_dynamic_device(0, target)) {
         return false;
     }
     ctx->moe_loan_dyn_saved = cur;
     if (lent_out) {
-        *lent_out = cur_bytes - ctx->moe_cache->estimate_dyn_bytes(target);
+        *lent_out = cur_bytes - ctx->moe_cache->estimate_dyn_bytes_device(0, target);
     }
     // Tensor shapes changed; drop captured graphs and re-reserve on
     // the next compute (same as the memory governor's need_re_reserve).
@@ -2218,7 +2221,7 @@ bool llama_internal_moe_loan_end(llama_context * ctx) {
     }
     const int32_t saved = ctx->moe_loan_dyn_saved;
     ctx->moe_loan_dyn_saved = -1;
-    if (!ctx->moe_cache->resize_dynamic(saved)) {
+    if (!ctx->moe_cache->resize_dynamic_device(0, saved)) {
         LLAMA_LOG_WARN("%s: moe loan return resize to %d slots failed\n", __func__, saved);
         return false;
     }

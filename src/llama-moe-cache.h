@@ -124,6 +124,12 @@ public:
     size_t estimate_dyn_bytes(int32_t dyn_slots_per_group) const;
     uint32_t max_safe_prefill_ubatch() const;
     bool resize_dynamic(int32_t target_dyn_slots_per_group);
+    // Device-scoped variants (VMM only). The idle-miner loan uses these
+    // to lend pages from device 0 without shrinking other devices.
+    size_t dyn_bytes_device(size_t dev_idx) const;
+    size_t estimate_dyn_bytes_device(size_t dev_idx, int32_t dyn_slots_per_group) const;
+    int32_t dyn_slots_device(size_t dev_idx) const;
+    bool resize_dynamic_device(size_t dev_idx, int32_t target_dyn_slots_per_group);
     llama_moe_cache_snapshot export_snapshot() const;
     void restore_snapshot(const llama_moe_cache_snapshot & snap);
 

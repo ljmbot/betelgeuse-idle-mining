@@ -990,9 +990,12 @@ struct llama_moe_cache::impl {
             vmm_alloc = (vmm_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_alloc");
             vmm_resize = (vmm_resize_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_resize");
             vmm_page = page ? page(d.buft) : 0;
-            if (!vmm_page || !vmm_alloc || !vmm_resize || devices.size() != 1) {
-                throw std::runtime_error("BEL_EXPERT_VMM requires one CUDA device with VMM");
+            if (!vmm_page || !vmm_alloc || !vmm_resize) {
+                throw std::runtime_error("BEL_EXPERT_VMM requires CUDA VMM support");
             }
+            // Multi-device VMM is allowed: banks are allocated per device
+            // (devices[g.id]). The idle-miner loan only shrinks device 0;
+            // see resize_dynamic_device().
             split_banks = false; // One slot space for both mappings.
         }
 
@@ -3510,8 +3513,8 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    bool resize_vmm(int32_t slots, int32_t previous) {
-        auto & d = devices.front();
+    bool resize_vmm_device(size_t dev_idx, int32_t slots, int32_t previous) {
+        auto & d = devices[dev_idx];
         if (d.copy_record && d.wait_copy) {
             d.copy_record(d.backend);
             d.wait_copy(d.backend);
@@ -3521,10 +3524,12 @@ struct llama_moe_cache::impl {
         // Commit shapes and invalidate the LRU only after all projections have grown.
         const char * fail = std::getenv("BEL_EXPERT_RESIZE_FAIL_GROW");
         for (auto & g : groups) {
+            if ((size_t) g.id != dev_idx) continue;
             for (auto * bank : g.banks) {
                 if (!vmm_resize(bank->buffer, bank_bytes(bank, g.perm_slots + slots + 1)) ||
                         (slots > previous && fail && *fail && std::strcmp(fail, "0") != 0)) {
                     for (const auto & old : groups) {
+                        if ((size_t) old.id != dev_idx) continue;
                         for (auto * w : old.banks) {
                             GGML_ASSERT(vmm_resize(w->buffer, bank_bytes(w, old.n_slots + 1)));
                         }
@@ -3538,6 +3543,7 @@ struct llama_moe_cache::impl {
             t->nb[3] = n*t->nb[2];
         };
         for (auto & g : groups) {
+            if ((size_t) g.id != dev_idx) continue;
             g.dyn_slots = slots;
             g.n_slots = g.perm_slots + slots;
             g.lru.resize_dynamic(g.n_slots);
@@ -3551,8 +3557,53 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        d.buf_dyn_size = estimate_device_dyn_bytes(0, slots);
+        d.buf_dyn_size = estimate_device_dyn_bytes(dev_idx, slots);
         return true;
+    }
+
+    bool resize_vmm(int32_t slots, int32_t previous) {
+        // Global resize: shrink/grow every device's dynamic tail together.
+        // Each device is synced and rolled back independently.
+        for (size_t dev_idx = 0; dev_idx < devices.size(); ++dev_idx) {
+            bool present = false;
+            for (const auto & g : groups) {
+                if ((size_t) g.id == dev_idx && g.n_slots > 0) { present = true; break; }
+            }
+            if (!present) continue;
+            if (!resize_vmm_device(dev_idx, slots, previous)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Device-scoped dynamic resize (VMM only). Used by the idle-miner
+    // loan, which only lends pages from device 0 and leaves the other
+    // devices' dynamic banks at full size.
+    bool resize_dynamic_device(size_t dev_idx, int32_t target_dyn_slots) {
+        if (!vmm_page || no_alloc || dev_idx >= devices.size()) {
+            return false;
+        }
+        int32_t clamped = std::max<int32_t>(target_dyn_slots, 1);
+        int32_t prev_dyn = 0;
+        bool any_change = false;
+        for (const group & g : groups) {
+            if ((size_t) g.id != dev_idx || g.n_slots == 0) continue;
+            clamped = std::min(clamped, g.max_slots - g.perm_slots);
+            prev_dyn = g.dyn_slots;
+            if (g.dyn_slots != clamped) any_change = true;
+        }
+        if (!any_change) {
+            return true;
+        }
+        wait_pf_worker();
+        for (auto & ly : layers) {
+            ly.pf_inflight.clear();
+            ly.has_fills = false;
+            ly.fill_dirty = true;
+            std::fill(ly.cpu_experts.begin(), ly.cpu_experts.end(), -1);
+        }
+        return resize_vmm_device(dev_idx, clamped, prev_dyn);
     }
 
     bool resize_dynamic(int32_t target_dyn_slots) {
@@ -3653,6 +3704,21 @@ struct llama_moe_cache::impl {
             total += estimate_device_dyn_bytes(id, dyn_slots_per_group);
         }
         return total;
+    }
+
+    size_t dyn_bytes_device(size_t dev_idx) const {
+        return dev_idx < devices.size() ? devices[dev_idx].buf_dyn_size : 0;
+    }
+
+    size_t estimate_dyn_bytes_device(size_t dev_idx, int32_t dyn_slots_per_group) const {
+        return dev_idx < devices.size() ? estimate_device_dyn_bytes(dev_idx, dyn_slots_per_group) : 0;
+    }
+
+    int32_t dyn_slots_device(size_t dev_idx) const {
+        for (const auto & g : groups) {
+            if ((size_t) g.id == dev_idx && g.n_slots > 0) return g.dyn_slots;
+        }
+        return 0;
     }
 };
 
@@ -3995,6 +4061,22 @@ uint32_t llama_moe_cache::max_safe_prefill_ubatch() const {
 
 bool llama_moe_cache::resize_dynamic(int32_t target_dyn_slots_per_group) {
     return pimpl->resize_dynamic(target_dyn_slots_per_group);
+}
+
+size_t llama_moe_cache::dyn_bytes_device(size_t dev_idx) const {
+    return pimpl->dyn_bytes_device(dev_idx);
+}
+
+size_t llama_moe_cache::estimate_dyn_bytes_device(size_t dev_idx, int32_t dyn_slots_per_group) const {
+    return pimpl->estimate_dyn_bytes_device(dev_idx, dyn_slots_per_group);
+}
+
+int32_t llama_moe_cache::dyn_slots_device(size_t dev_idx) const {
+    return pimpl->dyn_slots_device(dev_idx);
+}
+
+bool llama_moe_cache::resize_dynamic_device(size_t dev_idx, int32_t target_dyn_slots_per_group) {
+    return pimpl->resize_dynamic_device(dev_idx, target_dyn_slots_per_group);
 }
 
 llama_moe_cache_snapshot llama_moe_cache::export_snapshot() const {

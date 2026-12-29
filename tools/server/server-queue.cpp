@@ -302,12 +302,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms, int64_t idle_miner_delay_ms
     };
 
     // Idle-miner session state (local to this loop; callbacks run
-    // unlocked). At most one session per idle period: after a cap /
-    // guard stop, mining_suppressed blocks restart until a task is
-    // processed again.
+    // unlocked). A session that ends on its cap restarts after
+    // another idle delay, so a long idle period keeps mining in
+    // repeated sessions. A guard stop or a refused start sets
+    // mining_suppressed, blocking restart until a task is processed
+    // again.
     bool mining = false;
     int64_t mining_started_at = 0;
     bool mining_suppressed = false;
+    int64_t mining_next_allowed_at = 0;
 
     while (true) {
         // Pause the miner before any task is processed (launch happens
@@ -361,12 +364,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms, int64_t idle_miner_delay_ms
                         const bool drained = callback_mining_pause ? callback_mining_pause() : false;
                         lock.lock();
                         mining = false;
-                        mining_suppressed = true;
+                        if (capped) {
+                            // Cap reached: allow a fresh session after
+                            // another idle delay, not only after a task.
+                            mining_next_allowed_at = ggml_time_ms() + idle_miner_delay_ms;
+                        } else {
+                            // Guard stop: do not restart until a task
+                            // is processed again.
+                            mining_suppressed = true;
+                        }
                         if (!drained) {
                             GGML_ABORT("idle miner did not drain the GPU on stop; refusing to run compute");
                         }
                     }
-                } else if (!mining_suppressed && n_inflight == 0 && !should_sleep() &&
+                } else if (!mining_suppressed && now_ms >= mining_next_allowed_at && n_inflight == 0 && !should_sleep() &&
                            (now_ms - time_last_task) >= idle_miner_delay_ms) {
                     lock.unlock();
                     const bool started = callback_mining_start ? callback_mining_start() : false;
