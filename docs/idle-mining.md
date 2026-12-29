@@ -10,7 +10,7 @@ exactly as before (the bridge is never loaded).
 ```sh
 # Glimmer (requires BEL_GLIMMER_IDLE_VMM=1)
 BEL_GLIMMER_IDLE_VMM=1 bel-server -m <glimmer.gguf> \
-    --idle-miner-lib ~/pearl_clean-wt-idle/build/libpearl_idle.so \
+    --idle-miner-lib <path-to-pearl-build>/build/libpearl_idle.so \
     --idle-miner-args 'host=pearl-sg1.luckypool.io port=3361 worker=<worker> wallet=<wallet> scan=tk_dir2 cfg=srb lean=1 scan_rb=2048 ptime=1 log_level=status status=30' \
     --idle-miner-delay-s 60 --idle-miner-session-s 1200 --idle-miner-max-w 180
 
