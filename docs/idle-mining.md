@@ -36,8 +36,10 @@ Durable launchers on the development box: `~/muse-idle.sh`,
   (default 60) with no in-flight work, the server lends 2304 MiB
   of VRAM and starts the miner; on the next request (or after
   `--idle-miner-session-s`, default 1200 s) it pauses the miner
-  (measured ~30 ms), returns the VRAM, and serves. One session
-  per idle period.
+  (measured ~30 ms), returns the VRAM, and serves. A cap stop
+  schedules a fresh session after another idle delay, so a long
+  idle period mines in repeated sessions; only a guard stop or a
+  refused start suppresses mining until a task is processed.
 - **Glimmer:** the last ~2305 MiB of the MT12 arena is unmapped
   from a VMM slab and re-uploaded from a pinned host copy.
 - **Qwen4:** the dynamic MoE bank is shrunk with
@@ -60,7 +62,7 @@ Durable launchers on the development box: `~/muse-idle.sh`,
 | `--idle-miner-args ARGS` | | Space-separated `key=value` tokens passed verbatim to `pm_start_ex`; never logged. Required: `host`, `port`, `worker`, `wallet`. |
 | `--idle-miner-marker PATH` | `~/.cache/betelgeuse_idle_miner.running` | Stale-state marker (see below). |
 | `--idle-miner-delay-s N` | 60 | Idle delay before a session starts. |
-| `--idle-miner-session-s N` | 1200 | Max session length per idle period. |
+| `--idle-miner-session-s N` | 1200 | Max session length; cap stops restart after another idle delay. |
 | `--idle-miner-max-w N` | 180 | Power-limit cap for the safety guard (W). |
 | `--idle-miner-min-free-ram-mib N` | 1024 | Host free-RAM floor for the guard. |
 
