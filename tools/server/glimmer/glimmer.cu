@@ -1493,14 +1493,10 @@ bool glimmer_engine::idle_loan_end() {
     // loan does not hit memory_breakdown() on a decode-width sched.
     if (state->ctx) {
         llama_internal_ctx_invalidate_scheduler(state->ctx);
-        if (state->prefill_ubatch_rows > 0 &&
-            int(llama_n_ubatch(state->ctx)) != state->prefill_ubatch_rows) {
-            try {
-                llama_internal_glimmer_reserve(state->ctx, uint32_t(state->prefill_ubatch_rows));
-            } catch (const std::exception & e) {
-                fprintf(stderr, "glimmer idle-loan: full-ubatch reserve deferred (%s); generate() will re-reserve\n", e.what());
-            }
-        }
+        const uint32_t rows = state->prefill_ubatch_rows > 0 ?
+            uint32_t(state->prefill_ubatch_rows) : uint32_t(llama_n_ubatch(state->ctx));
+        try { llama_internal_glimmer_reserve(state->ctx, rows); }
+        catch (const std::exception & e) { fprintf(stderr, "glimmer idle-loan: full-ubatch reserve deferred (%s); generate() will re-reserve\n", e.what()); }
     }
     CU(cudaDeviceSynchronize());
     fprintf(stderr, "glimmer idle-loan: end (slab re-uploaded, graphs invalidated)\n");
