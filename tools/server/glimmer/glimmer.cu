@@ -1111,6 +1111,26 @@ struct glimmer_engine::impl {
         GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == end - 1);
     }
 
+    // Drop the decode-phase spilled-tensor promotions (the `extra`
+    // block filled by set_phase/set_phase_iq3). Every phase switch
+    // frees this before reserving; callers that reserve outside a
+    // phase switch (idle-loan return) must do the same, or the
+    // promotion block (free down to the 96/256 MiB guard) leaves
+    // too little room for the prefill graph buffers.
+    void drop_promotions() {
+        if (!extra) return;
+        if (iq3) {
+            if (g10ws.dma) CU(cudaStreamSynchronize(g10ws.dma));
+        } else if (gws.dma) {
+            CU(cudaStreamSynchronize(gws.dma));
+        }
+        CU(cudaFree(extra));
+        extra = nullptr;
+        if (iq3) g10ws.promoted.clear();
+        else std::fill_n(gws.promoted, 4 * 52, nullptr);
+        t_promoted.store(0, std::memory_order_relaxed);
+    }
+
     void set_phase_iq3(bool decode) {
         const int rows = decode ? small_batch : iq3_ubatch;
         if (int(llama_n_ubatch(ctx)) == rows) return;
@@ -1485,18 +1505,35 @@ bool glimmer_engine::idle_loan_end() {
     state->data.release_slab();
     CU(cudaMemGetInfo(&fb, &tb));
     fprintf(stderr, "glimmer idle-loan: end after re-upload free_mib=%.1f\n", double(fb) / 1048576.);
-    // Invalidate graphs and re-reserve at the current ubatch (the
-    // Phase 2-proven path: reserving at 512 here can OOM on the
-    // caching allocator's fragmented free blocks, and generate()
-    // re-reserves ubatch itself on the next request). Best-effort
-    // full-ubatch reserve afterwards so a shutdown right after the
-    // loan does not hit memory_breakdown() on a decode-width sched.
+    // Invalidate graphs and re-reserve at the prefill ubatch. Free
+    // the decode-phase promotions first: set_phase() does this on
+    // every switch, and without it the promotion block (allocated
+    // down to the 96 MiB free guard) leaves < the ~223 MiB the
+    // prefill graph buffers need, so the reserve OOMs on every
+    // loan return that follows a decode. If the prefill reserve
+    // still fails, fall back to the decode width (64 rows) so the
+    // scheduler is usable and generate()'s set_phase(false) can
+    // re-reserve at prefill width with a clean allocation.
     if (state->ctx) {
+        state->drop_promotions();
         llama_internal_ctx_invalidate_scheduler(state->ctx);
+        // Reserve immediately at the prefill ubatch, not deferred to
+        // the next request: a shutdown right after the loan would
+        // otherwise hit memory_breakdown() on a null scheduler.
         const uint32_t rows = state->prefill_ubatch_rows > 0 ?
             uint32_t(state->prefill_ubatch_rows) : uint32_t(llama_n_ubatch(state->ctx));
-        try { llama_internal_glimmer_reserve(state->ctx, rows); }
-        catch (const std::exception & e) { fprintf(stderr, "glimmer idle-loan: full-ubatch reserve deferred (%s); generate() will re-reserve\n", e.what()); }
+        try {
+            llama_internal_glimmer_reserve(state->ctx, rows);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "glimmer idle-loan: full-ubatch reserve failed (%s); falling back to decode width\n", e.what());
+            if (rows != impl::small_batch) {
+                try {
+                    llama_internal_glimmer_reserve(state->ctx, impl::small_batch);
+                } catch (const std::exception & e2) {
+                    fprintf(stderr, "glimmer idle-loan: decode-width reserve deferred (%s); generate() will re-reserve\n", e2.what());
+                }
+            }
+        }
     }
     CU(cudaDeviceSynchronize());
     fprintf(stderr, "glimmer idle-loan: end (slab re-uploaded, graphs invalidated)\n");

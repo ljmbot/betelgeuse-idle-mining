@@ -2239,7 +2239,10 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
-
+    // On failure re-arm the flag: clearing it up front left a
+    // half-built scheduler that decode() would skip re-reserving
+    // (flag false), then OOM in build_and_alloc_graph instead.
+    try {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -2394,6 +2397,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+    } catch (...) {
+        sched_need_reserve = true;
+        throw;
+    }
 }
 
 void llama_context::synchronize() {
